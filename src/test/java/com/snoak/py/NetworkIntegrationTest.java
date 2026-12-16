@@ -2,6 +2,7 @@ package com.snoak.py;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.sun.net.httpserver.HttpServer;
 import java.net.InetAddress;
@@ -61,6 +62,17 @@ class NetworkIntegrationTest {
         String src = "r = net.get('" + base + "/json').timeout(2000).send()\n"
             + "d = r.json()\nprint(r.status(), r.ok(), d['n'] + 1, d['tags'])\n";
         assertEquals("200 True 42 ['a', 'b']\n", engine(open()).run(src).output());
+    }
+
+    @Test
+    void jsonParserRejectsInvalidJsonNumbersWhitespaceAndStrings() {
+        assertEquals(1L, Net.Json.parse("1"));
+        assertEquals(1.25, Net.Json.parse("1.25e0"));
+        for (String invalid : new String[] {"01", "-01", "+1", ".1", "1.", "1e", "1e+", "1e9999", "\f1",
+                "\"raw\u0001control\""}) {
+            PyException e = assertThrows(PyException.class, () -> Net.Json.parse(invalid), invalid);
+            assertEquals("ValueError", e.kind(), invalid);
+        }
     }
 
     @Test

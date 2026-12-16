@@ -292,7 +292,9 @@ final class Net {
 
         private PyException bad() { return new PyException("ValueError", "invalid JSON at position " + i); }
 
-        private void ws() { while (i < s.length() && Character.isWhitespace(s.charAt(i))) i++; }
+        private void ws() {
+            while (i < s.length() && (s.charAt(i) == ' ' || s.charAt(i) == '\t' || s.charAt(i) == '\n' || s.charAt(i) == '\r')) i++;
+        }
 
         private Object value(int depth) {
             if (depth > MAX_DEPTH) throw new PyException("ValueError", "JSON nested too deeply");
@@ -336,17 +338,50 @@ final class Net {
             if (s.startsWith("true", i)) { i += 4; return true; }
             if (s.startsWith("false", i)) { i += 5; return false; }
             if (s.startsWith("null", i)) { i += 4; return null; }
+            return number();
+        }
+
+        private Object number() {
             int st = i;
-            while (i < s.length() && "+-0123456789.eE".indexOf(s.charAt(i)) >= 0) i++;
-            if (st == i) throw bad();
-            String num = s.substring(st, i);
+            if (i < s.length() && s.charAt(i) == '-') i++;
+            if (i >= s.length()) { i = st; throw bad(); }
+            if (s.charAt(i) == '0') {
+                i++;
+                if (i < s.length() && isDigit(s.charAt(i))) { i = st; throw bad(); }
+            } else if (s.charAt(i) >= '1' && s.charAt(i) <= '9') {
+                while (i < s.length() && isDigit(s.charAt(i))) i++;
+            } else { i = st; throw bad(); }
+
+            boolean floating = false;
+            if (i < s.length() && s.charAt(i) == '.') {
+                floating = true;
+                i++;
+                int fraction = i;
+                while (i < s.length() && isDigit(s.charAt(i))) i++;
+                if (i == fraction) { i = st; throw bad(); }
+            }
+            if (i < s.length() && (s.charAt(i) == 'e' || s.charAt(i) == 'E')) {
+                floating = true;
+                i++;
+                if (i < s.length() && (s.charAt(i) == '+' || s.charAt(i) == '-')) i++;
+                int exponent = i;
+                while (i < s.length() && isDigit(s.charAt(i))) i++;
+                if (i == exponent) { i = st; throw bad(); }
+            }
+
             try {
-                return num.matches("-?\\d+") ? (Object) Long.parseLong(num) : (Object) Double.parseDouble(num);
+                String num = s.substring(st, i);
+                if (!floating) return Long.parseLong(num);
+                double value = Double.parseDouble(num);
+                if (!Double.isFinite(value)) { i = st; throw bad(); }
+                return value;
             } catch (NumberFormatException e) {
                 i = st;
                 throw bad();
             }
         }
+
+        private static boolean isDigit(char c) { return c >= '0' && c <= '9'; }
 
         private String string() {
             i++;
@@ -354,6 +389,7 @@ final class Net {
             while (i < s.length()) {
                 char c = s.charAt(i++);
                 if (c == '"') return sb.toString();
+                if (c < 0x20) { i--; throw bad(); }
                 if (c != '\\') { sb.append(c); continue; }
                 if (i >= s.length()) break;
                 char e = s.charAt(i++);
