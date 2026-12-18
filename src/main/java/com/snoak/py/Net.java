@@ -34,6 +34,30 @@ import java.util.function.LongSupplier;
 final class Net {
     private Net() {}
 
+    private static final int MAX_REQUEST_BYTES = 1_048_576;
+    private static final RateLimit REQUEST_RATE = new RateLimit(60, System::nanoTime);
+
+    /** Shared across script runs loaded by this copy of Snoak, including runs on different threads. */
+    static final class RateLimit {
+        private static final long WINDOW_NANOS = TimeUnit.MINUTES.toNanos(1);
+        private final int maximum;
+        private final LongSupplier clock;
+        private final ArrayDeque<Long> attempts = new ArrayDeque<>();
+
+        RateLimit(int maximum, LongSupplier clock) {
+            if (maximum < 1) throw new IllegalArgumentException("rate limit must be positive");
+            this.maximum = maximum;
+            this.clock = clock;
+        }
+
+        synchronized void acquire() {
+            long now = clock.getAsLong();
+            while (!attempts.isEmpty() && now - attempts.peekFirst() >= WINDOW_NANOS) attempts.removeFirst();
+            if (attempts.size() >= maximum) throw new PyException("LimitError", "network request rate limit exceeded");
+            attempts.addLast(now);
+        }
+    }
+
     /** Enforces the per-request deadline while a response body is streaming. */
     private static final ScheduledExecutorService WATCHDOG = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "snoak-net-watchdog");
@@ -61,14 +85,20 @@ final class Net {
     static final class Namespace implements Native, AutoCloseable {
         private final NetPolicy policy;
         private final LongSupplier remainingMillis;
+        private final RateLimit rateLimit;
         private final Map<String, Channel> named = new HashMap<>();
         private int channels;
         private int requests;
         private HttpClient client;
 
         Namespace(NetPolicy policy, LongSupplier remainingMillis) {
+            this(policy, remainingMillis, REQUEST_RATE);
+        }
+
+        Namespace(NetPolicy policy, LongSupplier remainingMillis, RateLimit rateLimit) {
             this.policy = policy;
             this.remainingMillis = remainingMillis;
+            this.rateLimit = rateLimit;
         }
 
         @Override public String typeName() { return "net"; }
@@ -137,6 +167,7 @@ final class Net {
 
         Response send(Request r) {
             if (++requests > policy.maxRequests()) throw new PyException("LimitError", "network request limit exceeded");
+            if (!policy.hasProxy()) rejectImplicitProxy(r.uri);
             // Re-check right before connecting (DNS can change between validate() and here, e.g. DNS rebinding).
             if (!policy.allowPrivateAddresses() && !policy.hasProxy()) checkPublic(r.uri.getHost());
             long left = remainingMillis.getAsLong();
@@ -148,6 +179,8 @@ final class Net {
                             .connectTimeout(Duration.ofMillis(Math.max(1, timeout)));
                     if (policy.hasProxy()) {
                         cb.proxy(java.net.ProxySelector.of(new java.net.InetSocketAddress(policy.proxyHost(), policy.proxyPort())));
+                    } else {
+                        cb.proxy(java.net.ProxySelector.of(null));
                     }
                     client = cb.build();
                 }
@@ -156,7 +189,9 @@ final class Net {
                 b.method(r.method, r.body == null ? HttpRequest.BodyPublishers.noBody()
                         : HttpRequest.BodyPublishers.ofString(r.body, StandardCharsets.UTF_8));
                 long deadline = System.nanoTime() + Duration.ofMillis(Math.max(1, timeout)).toNanos();
-                HttpResponse<InputStream> resp = client.send(b.build(), HttpResponse.BodyHandlers.ofInputStream());
+                HttpRequest request = b.build();
+                rateLimit.acquire();
+                HttpResponse<InputStream> resp = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
                 // HttpRequest.timeout() only covers the wait for the response headers, so the body read gets its own
                 // deadline: a watchdog closes the stream, which unblocks the reader and releases the connection.
                 InputStream in = resp.body();
@@ -193,6 +228,16 @@ final class Net {
             } catch (IllegalArgumentException e) {
                 // e.g. a restricted or malformed header; the JDK's message is host text, so it stays out of the script.
                 throw new PyException("ValueError", "request rejected: invalid header or url");
+            }
+        }
+
+        private void rejectImplicitProxy(URI uri) {
+            java.net.ProxySelector selector = java.net.ProxySelector.getDefault();
+            if (selector == null) return;
+            List<java.net.Proxy> proxies = selector.select(uri);
+            if (proxies == null || proxies.isEmpty()
+                    || proxies.stream().anyMatch(p -> p == null || p.type() != java.net.Proxy.Type.DIRECT)) {
+                throw netErr("JVM proxy requires explicit Snoak proxy configuration");
             }
         }
     }
@@ -348,10 +393,37 @@ final class Net {
     }
 
     private static String body(Object v) {
-        if (v instanceof String s) return s;
-        StringBuilder sb = new StringBuilder();
-        Json.write(v, sb, 0);
-        return sb.toString();
+        String result;
+        if (v instanceof String s) {
+            if (s.length() > MAX_REQUEST_BYTES) throw requestTooLarge();
+            result = s;
+        } else {
+            BoundedBody sb = new BoundedBody();
+            Json.write(v, sb, 0);
+            result = sb.toString();
+        }
+        if (result.getBytes(StandardCharsets.UTF_8).length > MAX_REQUEST_BYTES) throw requestTooLarge();
+        return result;
+    }
+
+    private static PyException requestTooLarge() { return new PyException("LimitError", "request size limit exceeded"); }
+
+    private static final class BoundedBody {
+        private final StringBuilder text = new StringBuilder();
+
+        BoundedBody append(char c) {
+            if (text.length() >= MAX_REQUEST_BYTES) throw requestTooLarge();
+            text.append(c);
+            return this;
+        }
+
+        BoundedBody append(String s) {
+            if (s.length() > MAX_REQUEST_BYTES - text.length()) throw requestTooLarge();
+            text.append(s);
+            return this;
+        }
+
+        @Override public String toString() { return text.toString(); }
     }
 
     /** Minimal JSON reader/writer onto the interpreter's value model. */
@@ -456,16 +528,17 @@ final class Net {
         }
 
         @SuppressWarnings("unchecked")
-        static void write(Object v, StringBuilder sb, int depth) {
+        static void write(Object v, BoundedBody sb, int depth) {
             if (depth > MAX_DEPTH) throw new PyException("ValueError", "value nested too deeply");
             if (v == null) sb.append("null");
-            else if (v instanceof Boolean || v instanceof Long) sb.append(v);
+            else if (v instanceof Boolean || v instanceof Long) sb.append(v.toString());
             else if (v instanceof Double d) {
                 if (d.isNaN() || d.isInfinite()) throw new PyException("ValueError", "cannot encode nan/inf as JSON");
                 sb.append(Interpreter.fmtDouble(d));
             } else if (v instanceof String str) {
                 sb.append('"');
-                for (char c : str.toCharArray()) {
+                for (int i = 0; i < str.length(); i++) {
+                    char c = str.charAt(i);
                     switch (c) {
                         case '"' -> sb.append("\\\"");
                         case '\\' -> sb.append("\\\\");
