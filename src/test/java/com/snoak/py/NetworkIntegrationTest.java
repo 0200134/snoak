@@ -2,6 +2,8 @@ package com.snoak.py;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sun.net.httpserver.HttpServer;
 import java.net.InetAddress;
@@ -93,6 +95,56 @@ class NetworkIntegrationTest {
     }
 
     @Test
+    void requestBodiesAreBoundedInUtf8ForPostsAndBodyOverrides() {
+        PythonEngine e = engine(open());
+        assertTrue(e.runSafe("net.post('" + base + "/echo', 'a' * 1048576).send()", null).ok());
+        assertEquals(1_048_576, lastBody.get().length());
+        assertEquals("LimitError", e.runSafe("net.post('" + base + "/echo', 'a' * 1048577).send()", null).errorKind());
+        assertEquals("LimitError", e.runSafe("net.post('" + base + "/echo', 'é' * 524289).send()", null).errorKind());
+        assertEquals("LimitError", e.runSafe("net.get('" + base + "/echo').body(['a' * 1048576]).send()", null).errorKind());
+    }
+
+    @Test
+    void rateLimitIsSharedBetweenRunsAndCountsFailedAttempts() {
+        var clock = new java.util.concurrent.atomic.AtomicLong();
+        var rate = new Net.RateLimit(2, clock::get);
+        try (var first = new Net.Namespace(open(), () -> 5000, rate);
+             var second = new Net.Namespace(open(), () -> 5000, rate)) {
+            ((Net.Request) first.call("get", java.util.List.of(base + "/json"))).call("send", java.util.List.of());
+            PyException e = assertThrows(PyException.class,
+                () -> ((Net.Request) second.call("get", java.util.List.of("http://localhost:0/"))).call("send", java.util.List.of()));
+            assertEquals("NetworkError", e.kind());
+        }
+        try (var third = new Net.Namespace(open(), () -> 5000, rate)) {
+            PyException e = assertThrows(PyException.class,
+                () -> ((Net.Request) third.call("get", java.util.List.of(base + "/json"))).call("send", java.util.List.of()));
+            assertEquals("LimitError", e.kind());
+            clock.set(java.util.concurrent.TimeUnit.MINUTES.toNanos(1));
+            ((Net.Request) third.call("get", java.util.List.of(base + "/json"))).call("send", java.util.List.of());
+        }
+    }
+
+    @Test
+    void rateLimitIsAtomicAcrossThreads() throws Exception {
+        var rate = new Net.RateLimit(60, () -> 0);
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(8);
+        try {
+            var tasks = new java.util.ArrayList<java.util.concurrent.Callable<Boolean>>();
+            for (int i = 0; i < 100; i++) tasks.add(() -> {
+                try { rate.acquire(); return true; } catch (PyException e) {
+                    assertEquals("LimitError", e.kind());
+                    return false;
+                }
+            });
+            int admitted = 0;
+            for (var result : pool.invokeAll(tasks)) if (result.get()) admitted++;
+            assertEquals(60, admitted);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
     void requestsGoThroughConfiguredProxyAndNeverResolveLocally() {
         server.createContext("/", ex -> {
             lastBody.set(ex.getRequestURI().toString());
@@ -104,6 +156,32 @@ class NetworkIntegrationTest {
         assertEquals("http://intranet.invalid/data", lastBody.get());
         PythonEngine.Outcome denied = engine(p).runSafe("net.get('http://other.invalid/').send()", null);
         assertEquals("NetworkError", denied.errorKind());
+    }
+
+    @Test
+    void jvmDefaultProxyCannotBeBypassedWithoutExplicitConfiguration() throws Exception {
+        HttpServer proxy = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        var proxyRequests = new java.util.concurrent.atomic.AtomicInteger();
+        proxy.createContext("/", ex -> {
+            proxyRequests.incrementAndGet();
+            reply(ex, 200, "via proxy");
+        });
+        proxy.start();
+        java.net.ProxySelector previous = java.net.ProxySelector.getDefault();
+        try {
+            java.net.ProxySelector.setDefault(java.net.ProxySelector.of(
+                    new InetSocketAddress(InetAddress.getLoopbackAddress(), proxy.getAddress().getPort())));
+            PythonEngine.Outcome denied = engine(open()).runSafe("net.get('" + base + "/json').send()", null);
+            assertEquals("NetworkError", denied.errorKind());
+            assertTrue(denied.errorMessage().contains("JVM proxy requires explicit Snoak proxy configuration"));
+            assertEquals(0, proxyRequests.get());
+            NetPolicy configured = open().withProxy("127.0.0.1", proxy.getAddress().getPort());
+            assertEquals("via proxy\n", engine(configured).run("print(net.get('" + base + "/json').send().text())").output());
+            assertEquals(1, proxyRequests.get());
+        } finally {
+            java.net.ProxySelector.setDefault(previous);
+            proxy.stop(0);
+        }
     }
 
     @Test

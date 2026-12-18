@@ -43,10 +43,19 @@ chainable blocks: `net.get(url).header(k, v).send().pipe(ch)`, `net.post(url, ob
 `net.channel([name])` with `send/recv/drain/size/close/pipe`. HTTP reaches only `allowed-hosts` (https unless
 `allow-http`), never follows redirects, rejects private/loopback addresses unless `allow-private-addresses`, and is
 capped by `max-requests`, `max-response-bytes` and `timeout-millis`. Failures raise catchable `NetworkError`/`TimeoutError`.
+Each request body is limited to 1 MiB of UTF-8, and at most 60 HTTP request attempts per rolling minute are permitted
+across all script runs sharing the Snoak class loader. The rate limit counts attempts even if the connection fails;
+it is not shared between class loaders, processes or replicas. It counts HTTP sends, not TCP connections or
+transport-level retries. The JVM's normal TLS certificate and hostname verification apply to HTTPS.
 VPN is optional and external (Snoak never builds tunnels): `proxy-host`/`proxy-port` force every request through an HTTP
 proxy/VPN gateway (no direct fallback; the host allow-list still applies, but the private-address check is skipped because
 the proxy, not Snoak, resolves the host), and `vpn-networks` (CIDRs such as `10.8.0.0/24`) permit private addresses only
-inside those subnets.
+inside those subnets. Without an explicit Snoak proxy, requests that the JVM's default proxy selector would proxy
+are rejected rather than bypassing that proxy; otherwise Snoak connects directly. Configure the Snoak proxy explicitly
+when proxying is required, and block direct egress at the network layer.
+Only allow hosts you are authorized to contact; an allow-list does not establish legal authorization. DNS checks cannot
+pin the address used by the HTTP client, so DNS rebinding can bypass the private-address check. Use an egress firewall
+or a trusted proxy that independently enforces destination restrictions when running untrusted scripts.
 Math (always available, no import): constants `pi`, `tau`, `E`, `inf`, `nan`; `sqrt exp log log2 log10 sin cos tan asin acos atan atan2
 hypot degrees radians floor ceil trunc sign clamp isnan isinf` and integer `gcd lcm isqrt factorial comb powmod`. Domain errors raise
 `ValueError`; 64-bit overflow raises `OverflowError` (`factorial` caps at 20).
